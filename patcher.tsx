@@ -13,6 +13,7 @@ import {
     hashString,
     isLikelySpellcheckSuggestionItem,
     isVariableSubmenu,
+    KnownItemMeta,
     LayoutEntry,
     namespaceSvgIds,
     normalizeItemId,
@@ -31,8 +32,11 @@ const QUICK_EDIT_SEP_KEY = "cme-quick-edit-sep";
 const EMPTY_PLACEHOLDER_ID = "vc-cme-empty-placeholder";
 const CUSTOM_SUBMENU_PREFIX = "vc-cme-sub-";
 const CUSTOM_ACTION_PREFIX = "vc-cme-act-";
+const CUSTOM_FAKE_PREFIX = "vc-cme-fake-";
 const QUICKREACT_BAR_ID = "quickreact-bar";
 const SNOWFLAKE_TEST_RE = /(?<!\d)\d{16,22}(?!\d)/;
+const UUID_TEST_RE = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i;
+const URL_TEST_RE = /https?:\/\/\S+/i;
 
 const TwemojiModule = findByPropsLazy("getURL", "getEmojiColors");
 const TwemojiAltModule = findByPropsLazy("convertSurrogateToName", "getURL");
@@ -80,6 +84,12 @@ interface DomScrapeTarget {
     isSubmenu?: boolean;
 }
 
+interface SubmenuLocalSpan {
+    start: number;
+    end: number;
+    code: string;
+}
+
 let detectedNativeIconMode: IconPropMode | null = null;
 let detectedNativeSubmenuIconMode: IconPropMode | null = null;
 let detectedLeadingShape: LeadingAccessoryShape = "object";
@@ -109,6 +119,12 @@ const IGNORED_STATIC_NAVIDS = new Set([
     "channel-members",
     "chat-messages",
     "vc-cme-editor",
+]);
+
+const JS_KEYWORDS = new Set([
+    "return", "null", "true", "false", "void", "undefined", "new", "typeof",
+    "const", "let", "var", "if", "else", "for", "while", "switch", "case",
+    "function", "class", "this", "super", "await", "async", "in", "of",
 ]);
 
 function getWebpackRequire(): any {
@@ -950,6 +966,160 @@ function detectStaticVariableGroup(propsMap: Map<string, string>): { id: string;
     return null;
 }
 
+function markReferencedModulesConsumed(
+    expr: string,
+    imports: Map<string, string>,
+    varToModId: Map<string, string>,
+    consumedModIds: Set<string>
+) {
+    const identRe = /\b([a-zA-Z_$][\w$]*)\b/g;
+    let m: RegExpExecArray | null;
+    while ((m = identRe.exec(expr)) !== null) {
+        const modId = varToModId.get(m[1]) ?? imports.get(m[1]);
+        if (modId) consumedModIds.add(modId);
+    }
+}
+
+function findEnclosingBlockStart(src: string, pos: number): number {
+    let depth = 0;
+    let quote: string | null = null;
+    const minIdx = Math.max(0, pos - 25000);
+    for (let i = pos - 1; i >= minIdx; i--) {
+        const ch = src[i];
+        if (quote) {
+            if (ch === quote && src[i - 1] !== "\\") quote = null;
+            continue;
+        }
+        if (ch === '"' || ch === "'" || ch === "`") {
+            quote = ch;
+            continue;
+        }
+        if (ch === "}") depth++;
+        else if (ch === "{") {
+            if (depth === 0) return i;
+            depth--;
+        }
+    }
+    return 0;
+}
+
+function scanInitializerEnd(src: string, startIdx: number, maxEnd: number): number {
+    let depth = 0;
+    let quote: string | null = null;
+    let escaped = false;
+    const limit = Math.min(src.length, maxEnd);
+    for (let i = startIdx; i < limit; i++) {
+        const ch = src[i];
+        if (quote) {
+            if (escaped) escaped = false;
+            else if (ch === "\\") escaped = true;
+            else if (ch === quote) quote = null;
+            continue;
+        }
+        if (ch === '"' || ch === "'" || ch === "`") {
+            quote = ch;
+            continue;
+        }
+        if (ch === "(" || ch === "[" || ch === "{") depth++;
+        else if (ch === ")" || ch === "]" || ch === "}") {
+            if (depth === 0) return i;
+            depth--;
+        } else if ((ch === "," || ch === ";") && depth === 0) {
+            return i;
+        }
+    }
+    return limit;
+}
+
+function findSubmenuChildLocalSpans(
+    slice: string,
+    imports: Map<string, string>
+): {
+    excludedSpans: Array<{ start: number; end: number; }>;
+    spansByItemPos: Map<number, SubmenuLocalSpan[]>;
+} {
+    const excludedSpans: Array<{ start: number; end: number; }> = [];
+    const spansByItemPos = new Map<number, SubmenuLocalSpan[]>();
+    const jsxRe = /(?:\(\s*0\s*,\s*[\w$.]+\.jsxs?\s*\)|[\w$.]+\.createElement)\s*\(\s*([^,()]+?)\s*,\s*\{/g;
+    const hasJsxRe = /(?:\.jsxs?\s*\)|\.createElement)\s*\(/;
+
+    let pos = 0;
+    while (pos < slice.length) {
+        jsxRe.lastIndex = pos;
+        const m = jsxRe.exec(slice);
+        if (!m) break;
+
+        const openBraceIdx = m.index + m[0].length - 1;
+        const propsBody = extractBalancedObject(slice, openBraceIdx);
+        if (propsBody === null) {
+            pos = openBraceIdx + 1;
+            continue;
+        }
+        const endPos = openBraceIdx + propsBody.length + 2;
+        const propsMap = parseTopLevelProps(propsBody);
+
+        if (isLikelyStaticMenuItemProps(propsMap) && propsMap.has("children")) {
+            const childrenExpr = propsMap.get("children")!;
+            const itemStart = m.index;
+            const blockStart = findEnclosingBlockStart(slice, itemStart);
+            const foundSpans: SubmenuLocalSpan[] = [];
+            const seenIdents = new Set<string>();
+
+            const identRe = /\b([a-zA-Z_$][\w$]*)\b/g;
+            let im: RegExpExecArray | null;
+            while ((im = identRe.exec(childrenExpr)) !== null) {
+                const ident = im[1];
+                if (seenIdents.has(ident) || JS_KEYWORDS.has(ident) || imports.has(ident)) continue;
+                seenIdents.add(ident);
+
+                const esc = escapeRegExp(ident);
+
+                const fnRe = new RegExp(`\\bfunction\\s+${esc}\\s*\\(`, "g");
+                let fm: RegExpExecArray | null;
+                while ((fm = fnRe.exec(slice)) !== null) {
+                    const parenStart = fm.index + fm[0].length - 1;
+                    const params = extractBalancedDelim(slice, parenStart, "(", ")", 4000);
+                    if (params === null) continue;
+                    let braceIdx = parenStart + params.length + 2;
+                    while (braceIdx < slice.length && /\s/.test(slice[braceIdx])) braceIdx++;
+                    const body = extractBalancedObject(slice, braceIdx);
+                    if (body === null) continue;
+                    const fnEnd = braceIdx + body.length + 2;
+                    if (fm.index <= itemStart && fnEnd >= endPos) continue;
+                    if (/navId\s*:/.test(body) || !hasJsxRe.test(body)) continue;
+                    foundSpans.push({ start: fm.index, end: fnEnd, code: body });
+                    excludedSpans.push({ start: fm.index, end: fnEnd });
+                }
+
+                const declRe = new RegExp(`(?:\\b(?:let|const|var)\\s+|,\\s*)${esc}\\s*=`, "g");
+                declRe.lastIndex = blockStart;
+                let lastDecl: RegExpExecArray | null = null;
+                let dm: RegExpExecArray | null;
+                while ((dm = declRe.exec(slice)) !== null && dm.index < itemStart) {
+                    lastDecl = dm;
+                }
+                if (lastDecl) {
+                    const initStart = lastDecl.index + lastDecl[0].length;
+                    const initEnd = scanInitializerEnd(slice, initStart, itemStart);
+                    const initCode = slice.slice(initStart, initEnd);
+                    if (initEnd <= itemStart && !/navId\s*:/.test(initCode) && hasJsxRe.test(initCode)) {
+                        foundSpans.push({ start: initStart, end: initEnd, code: initCode });
+                        excludedSpans.push({ start: initStart, end: initEnd });
+                    }
+                }
+            }
+
+            if (foundSpans.length > 0) {
+                spansByItemPos.set(openBraceIdx, foundSpans);
+            }
+        }
+
+        pos = endPos;
+    }
+
+    return { excludedSpans, spansByItemPos };
+}
+
 function extractNodesFromJsxSlice(
     slice: string,
     navId: string,
@@ -962,6 +1132,7 @@ function extractNodesFromJsxSlice(
     consumedModIds: Set<string>
 ): ExtractedNode[] {
     const nodes: ExtractedNode[] = [];
+    const { excludedSpans, spansByItemPos } = findSubmenuChildLocalSpans(slice, imports);
     const jsxRe = /(?:\(\s*0\s*,\s*[\w$.]+\.jsxs?\s*\)|[\w$.]+\.createElement)\s*\(\s*([^,()]+?)\s*,\s*\{/g;
 
     let pos = 0;
@@ -969,6 +1140,12 @@ function extractNodesFromJsxSlice(
         jsxRe.lastIndex = pos;
         const m = jsxRe.exec(slice);
         if (!m) break;
+
+        const enclosingExcluded = excludedSpans.find(s => m.index >= s.start && m.index < s.end);
+        if (enclosingExcluded) {
+            pos = enclosingExcluded.end;
+            continue;
+        }
 
         const compExpr = m[1].trim();
         const openBraceIdx = m.index + m[0].length - 1;
@@ -1006,6 +1183,7 @@ function extractNodesFromJsxSlice(
                 rawId !== EMPTY_PLACEHOLDER_ID &&
                 !rawId.startsWith(CUSTOM_SUBMENU_PREFIX) &&
                 !rawId.startsWith(CUSTOM_ACTION_PREFIX) &&
+                !rawId.startsWith(CUSTOM_FAKE_PREFIX) &&
                 !/^quickreact-/i.test(rawId)
             ) {
                 const resolvedLabel = resolveStaticLabelExpr(propsMap.get("label"), imports, req);
@@ -1028,30 +1206,51 @@ function extractNodesFromJsxSlice(
                 const isVarSub = isSubmenu && (isVariableSubmenu(normId, label) || (Boolean(childrenExpr) && /\.map\s*\(/.test(childrenExpr!) && !/id\s*:\s*["']/.test(childrenExpr!)));
                 let subNodes: ExtractedNode[] | undefined;
 
-                if (childrenExpr && !isVarSub) {
-                    const extracted = extractNodesFromJsxSlice(
-                        childrenExpr,
-                        navId,
-                        imports,
-                        varToModId,
-                        req,
-                        visitedModIds,
-                        depth,
-                        isPluginSource,
-                        consumedModIds
-                    );
-                    const helperNodes = extractReferencedHelperNodes(
-                        childrenExpr,
-                        navId,
-                        imports,
-                        varToModId,
-                        req,
-                        visitedModIds,
-                        depth,
-                        consumedModIds
-                    );
-                    const combined = dedupeExtractedNodes([...extracted, ...helperNodes]);
-                    if (combined.length > 0) subNodes = combined;
+                if (childrenExpr) {
+                    markReferencedModulesConsumed(childrenExpr, imports, varToModId, consumedModIds);
+                    if (!isVarSub) {
+                        const extracted = extractNodesFromJsxSlice(
+                            childrenExpr,
+                            navId,
+                            imports,
+                            varToModId,
+                            req,
+                            visitedModIds,
+                            depth,
+                            isPluginSource,
+                            consumedModIds
+                        );
+                        const localSpans = spansByItemPos.get(openBraceIdx) ?? [];
+                        const localSpanNodes: ExtractedNode[] = [];
+                        for (const sp of localSpans) {
+                            markReferencedModulesConsumed(sp.code, imports, varToModId, consumedModIds);
+                            localSpanNodes.push(
+                                ...extractNodesFromJsxSlice(
+                                    sp.code,
+                                    navId,
+                                    imports,
+                                    varToModId,
+                                    req,
+                                    visitedModIds,
+                                    depth,
+                                    isPluginSource,
+                                    consumedModIds
+                                )
+                            );
+                        }
+                        const helperNodes = extractReferencedHelperNodes(
+                            childrenExpr,
+                            navId,
+                            imports,
+                            varToModId,
+                            req,
+                            visitedModIds,
+                            depth,
+                            consumedModIds
+                        );
+                        const combined = dedupeExtractedNodes([...extracted, ...localSpanNodes, ...helperNodes]);
+                        if (combined.length > 0) subNodes = combined;
+                    }
                 }
 
                 nodes.push({
@@ -1180,7 +1379,7 @@ function extractNodesFromModuleSource(
     );
 
     const extraHelperNodes: ExtractedNode[] = [];
-    if (depth < 2 && req?.m) {
+    if (depth === 0 && req?.m) {
         const seenModIds = new Set<string>(consumedModIds);
         for (const modId of new Set([...varToModId.values(), ...imports.values()])) {
             if (seenModIds.has(modId) || visitedModIds.has(modId)) continue;
@@ -1461,6 +1660,7 @@ function isMenuGroup(el: React.ReactElement<any>): boolean {
         p &&
         p.children !== undefined &&
         p.id === undefined &&
+        p.label === undefined &&
         p.action === undefined &&
         p.render === undefined &&
         p.control === undefined &&
@@ -1514,8 +1714,18 @@ function inspectSubmenuChildrenDynamicity(navId: string, childrenProp: any): {
                 const p = el.props ?? {};
                 const rawId = typeof p.id === "string" ? p.id : "";
                 const rawLabel = typeof p.label === "string" ? p.label : extractTextFromNode(p.label);
-                if (rawId && !/^devmode-copy-id-/i.test(rawId) && SNOWFLAKE_TEST_RE.test(rawId)) {
-                    looksVariable = true;
+
+                if (rawId && !/^devmode-copy-id-/i.test(rawId)) {
+                    if (
+                        SNOWFLAKE_TEST_RE.test(rawId) ||
+                        UUID_TEST_RE.test(rawId) ||
+                        URL_TEST_RE.test(rawId) ||
+                        normalizeItemId(rawId, rawLabel) === "*" ||
+                        /^remove-emoji-reactions-/i.test(rawId) ||
+                        /\p{Extended_Pictographic}/u.test(rawId)
+                    ) {
+                        looksVariable = true;
+                    }
                 }
                 if (rawId && isLikelySpellcheckSuggestionItem(navId, rawId, rawLabel)) {
                     looksVariable = true;
@@ -1527,6 +1737,14 @@ function inspectSubmenuChildrenDynamicity(navId: string, childrenProp: any): {
                     p.group === "languages"
                 ) {
                     looksVariable = true;
+                }
+                if (p.children !== undefined) {
+                    if (isVariableSubmenu(rawId, rawLabel)) {
+                        looksVariable = true;
+                    } else if (!looksVariable) {
+                        const nested = inspectSubmenuChildrenDynamicity(navId, p.children);
+                        if (nested.looksVariable) looksVariable = true;
+                    }
                 }
                 continue;
             }
@@ -2557,6 +2775,7 @@ function extractMenuTree(navId: string, children: any[], ctx: MenuContextArgs): 
                 (typeof props.id === "string" &&
                     (props.id.startsWith(CUSTOM_SUBMENU_PREFIX) ||
                         props.id.startsWith(CUSTOM_ACTION_PREFIX) ||
+                        props.id.startsWith(CUSTOM_FAKE_PREFIX) ||
                         props.id.startsWith(`${EMPTY_PLACEHOLDER_ID}-`)))
             ) {
                 return;
@@ -2772,6 +2991,39 @@ function buildCustomActionElement(entry: LayoutEntry, ctx: MenuContextArgs): Rea
     return <Menu.MenuItem key={`${CUSTOM_ACTION_PREFIX}${entry.id}`} {...itemProps} />;
 }
 
+function buildFakeItemElement(
+    entry: LayoutEntry,
+    meta: KnownItemMeta | undefined,
+    keyPrefix: string,
+    ctx: MenuContextArgs
+): React.ReactElement<any> {
+    const rawLabel = entry.customLabel || meta?.label || prettifyItemId(entry.id);
+    const itemProps: Record<string, any> = {
+        id: `${CUSTOM_FAKE_PREFIX}${entry.id}`,
+        label: resolveDynamicCustomLabel(rawLabel, ctx),
+        action: () => { },
+    };
+
+    if (entry.customColor) {
+        applyColorToProps(itemProps, entry.customColor);
+    } else if (meta?.isDanger) {
+        itemProps.color = "danger";
+    }
+
+    const mode = resolveTargetIconMode(false);
+    if (entry.customIcon === "") {
+        applyIconToProps(itemProps, null, mode);
+    } else if (typeof entry.customIcon === "string" && entry.customIcon.length > 0) {
+        const comp = getScrapedIconRenderer(entry.customIcon);
+        if (comp) applyIconToProps(itemProps, comp, mode);
+    } else if (meta?.defaultIconId) {
+        const comp = getScrapedIconRenderer(meta.defaultIconId);
+        if (comp) applyIconToProps(itemProps, comp, mode);
+    }
+
+    return <Menu.MenuItem key={`${keyPrefix}-fake-${entry.id}`} {...itemProps} />;
+}
+
 function deleteExtractedSubtreeFromLiveMap(nodes: ExtractedNode[] | undefined, liveMap: Map<string, LiveItem>) {
     if (!nodes) return;
     for (const n of nodes) {
@@ -2834,7 +3086,8 @@ function buildMenuGroups(
     keyPrefix: string,
     ctx: MenuContextArgs,
     quickReactions: [string, string, string, string] | undefined,
-    scrapeTargets: DomScrapeTarget[]
+    scrapeTargets: DomScrapeTarget[],
+    itemsMeta: Record<string, KnownItemMeta>
 ): React.ReactElement<any>[] {
     const out: React.ReactElement<any>[] = [];
     let currentGroup: React.ReactElement<any>[] = [];
@@ -2862,7 +3115,8 @@ function buildMenuGroups(
                 `${keyPrefix}-sub-${entry.id}`,
                 ctx,
                 quickReactions,
-                scrapeTargets
+                scrapeTargets,
+                itemsMeta
             );
             if (subGroups.length > 0) {
                 const subProps: Record<string, any> = {
@@ -2935,7 +3189,8 @@ function buildMenuGroups(
                             `${keyPrefix}-nat-${entry.id}`,
                             ctx,
                             quickReactions,
-                            scrapeTargets
+                            scrapeTargets,
+                            itemsMeta
                         );
                         const finalSubChildren = subGroups.length > 0
                             ? subGroups
@@ -2948,11 +3203,16 @@ function buildMenuGroups(
                             patchSingleLiveElement(live.element, live.rawLabel, live.iconProp, entry, ctx, finalSubChildren)
                         );
                     } else {
+                        if (live.meta.children) {
+                            deleteExtractedSubtreeFromLiveMap(live.meta.children, liveMap);
+                        }
                         currentGroup.push(
                             patchSingleLiveElement(live.element, live.rawLabel, live.iconProp, entry, ctx)
                         );
                     }
                 }
+            } else if (entry.userAdded || itemsMeta[entry.id]?.isUserAdded) {
+                currentGroup.push(buildFakeItemElement(entry, itemsMeta[entry.id], keyPrefix, ctx));
             }
         }
     }
@@ -2995,7 +3255,8 @@ export function createContextMenuPatch(getShowQuickEdit: () => boolean): GlobalC
                 "cme-root",
                 ctx,
                 menuData.quickReactions,
-                scrapeTargets
+                scrapeTargets,
+                menuData.items
             );
 
             if (liveMap.size > 0) {

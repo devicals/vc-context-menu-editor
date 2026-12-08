@@ -98,6 +98,7 @@ export interface LayoutEntry {
     children?: LayoutEntry[];
     actionKind?: "react";
     emoji?: string;
+    userAdded?: boolean;
 }
 
 export interface KnownItemMeta {
@@ -108,6 +109,7 @@ export interface KnownItemMeta {
     isVariable?: boolean;
     isDanger?: boolean;
     isPlugin?: boolean;
+    isUserAdded?: boolean;
     defaultIconId?: string;
 }
 
@@ -173,6 +175,7 @@ const VARIABLE_SUBMENU_IDS = new Set([
     "guild-roles",
     "remove-reaction",
     "remove-reactions",
+    "remove-emoji-reactions",
     "add-reaction",
     "add-reactions",
     "burst-reaction",
@@ -189,6 +192,7 @@ const VARIABLE_SUBMENU_IDS = new Set([
     "voice-move",
     "languages",
     "spellcheck-languages",
+    "translate",
     "switch-accounts",
     "switch-account",
     "accounts",
@@ -197,10 +201,16 @@ const VARIABLE_SUBMENU_IDS = new Set([
     "guild-folders",
     "move-to-folder",
     "add-to-folder",
+    "favorite-channel",
+    "favourite-channel",
     "input-devices",
     "output-devices",
     "video-devices",
     "audio-devices",
+    "audioinput-devices",
+    "audiooutput-devices",
+    "videoinput-devices",
+    "input-profiles",
     "devices",
     "cameras",
     "microphones",
@@ -216,6 +226,15 @@ const VARIABLE_SUBMENU_IDS = new Set([
     "soundboard",
     "streams",
     "activities",
+    "themes",
+    "plugins",
+    "custom-rpc-profiles",
+    "guild-automod-add-selection",
+    "clips-length",
+    "clips-resolution",
+    "clips-framerate",
+    "sort-by",
+    "skin-tone",
 ]);
 
 const VARIABLE_SUBMENU_LABELS = new Set([
@@ -223,6 +242,7 @@ const VARIABLE_SUBMENU_LABELS = new Set([
     "app actions",
     "roles",
     "remove reaction",
+    "remove reactions",
     "add reaction",
     "suggestions",
     "invite to server",
@@ -231,6 +251,12 @@ const VARIABLE_SUBMENU_LABELS = new Set([
     "move to",
     "move to folder",
     "add to folder",
+    "add to favourites",
+    "add to favorites",
+    "input device",
+    "output device",
+    "camera",
+    "input profile",
 ]);
 
 export const KNOWN_STATIC_TEXTAREA_IDS = new Set([
@@ -900,6 +926,127 @@ function remapIconReferencesInMenus(remaps: Map<string, string>) {
     if (changed) scheduleSave();
 }
 
+function isBareEmojiId(id: string): boolean {
+    const trimmed = id.trim();
+    if (!trimmed || /[a-zA-Z0-9_-]/.test(trimmed)) return false;
+    return /\p{Extended_Pictographic}/u.test(trimmed) || /^[\u2600-\u27BF\uFE0F\u200D]+$/.test(trimmed);
+}
+
+function isLeakedRootSubmenuItem(
+    navId: string,
+    id: string,
+    label: string | undefined,
+    rootIds: Set<string>
+): boolean {
+    if (/^\*#\d+$/.test(id)) return true;
+    if (id === "*" && navId !== "switch-accounts-submenu") return true;
+    if (/^remove-emoji-reactions-/i.test(id)) return true;
+    if (isBareEmojiId(id)) return true;
+
+    if (rootIds.has("apps") && (id === "command-search" || id === "menu-commands-empty" || id === "menu-commands-placeholder")) {
+        return true;
+    }
+    if (rootIds.has("add-reaction") && id === "other-reactions") {
+        return true;
+    }
+    if (rootIds.has("suggestions") && id === "command-suggestions") {
+        return true;
+    }
+    if (
+        rootIds.has("message-logger") &&
+        /^(?:open-logs(?:-for-(?:user|channel))?|(?:blacklisted|whitelisted)Ids-(?:User|Channel)-.*)$/i.test(id)
+    ) {
+        return true;
+    }
+    if (
+        (rootIds.has("mute-channel") || rootIds.has("mute-guild")) &&
+        (
+            /^(?:mute-duration-|for-\d+-|until-)/i.test(id) ||
+            (typeof label === "string" && /^(?:For \d+ (?:Minutes?|Hours?)|Until I turn it back on)$/i.test(label.trim()))
+        )
+    ) {
+        return true;
+    }
+    return false;
+}
+
+function pruneOrphanedItems(menu: MenuData): boolean {
+    if (!menu.items) return false;
+    const referenced = collectLayoutItemIds(menu.layout);
+    if (Array.isArray(menu.defaultLayout)) {
+        collectLayoutItemIds(menu.defaultLayout, referenced);
+    }
+    let mutated = false;
+    for (const id of Object.keys(menu.items)) {
+        if (!referenced.has(id)) {
+            delete menu.items[id];
+            mutated = true;
+        }
+    }
+    return mutated;
+}
+
+function mergeMissingLayoutEntries(
+    targetLayout: LayoutEntry[],
+    sourceLayout: LayoutEntry[],
+    itemsMap: Record<string, KnownItemMeta>,
+    defaultHidden: boolean
+) {
+    const targetIds = collectLayoutItemIds(targetLayout);
+
+    const mergeChildrenIntoParent = (parentId: string, sourceChildren: LayoutEntry[]) => {
+        const meta = itemsMap[parentId];
+        if (meta?.isVariableSubmenu || isVariableSubmenu(parentId, meta?.label)) return;
+        const targetParent = findEntryRecursive(targetLayout, parentId, ["item", "submenu"]);
+        if (!targetParent) return;
+        if (!Array.isArray(targetParent.children)) targetParent.children = [];
+
+        for (const child of sourceChildren) {
+            if (child.type === "item") {
+                if (!targetIds.has(child.id)) {
+                    targetParent.children.push({
+                        type: "item",
+                        id: child.id,
+                        hidden: defaultHidden,
+                        ...(child.userAdded ? { userAdded: true } : {}),
+                    });
+                    targetIds.add(child.id);
+                }
+                if (Array.isArray(child.children) && child.children.length > 0) {
+                    mergeChildrenIntoParent(child.id, child.children);
+                }
+            } else if (child.type === "submenu" && Array.isArray(child.children)) {
+                mergeChildrenIntoParent(parentId, child.children);
+            }
+        }
+    };
+
+    const walkRoot = (entries: LayoutEntry[]) => {
+        for (const entry of entries) {
+            if (entry.type === "submenu") {
+                if (Array.isArray(entry.children)) walkRoot(entry.children);
+                continue;
+            }
+            if (entry.type !== "item") continue;
+
+            if (!targetIds.has(entry.id)) {
+                targetLayout.push({
+                    type: "item",
+                    id: entry.id,
+                    hidden: defaultHidden,
+                    ...(entry.userAdded ? { userAdded: true } : {}),
+                });
+                targetIds.add(entry.id);
+            }
+            if (Array.isArray(entry.children) && entry.children.length > 0) {
+                mergeChildrenIntoParent(entry.id, entry.children);
+            }
+        }
+    };
+
+    walkRoot(sourceLayout);
+}
+
 function migrateStore(store: Record<string, MenuData>): boolean {
     let mutated = false;
     for (const menu of Object.values(store)) {
@@ -907,7 +1054,25 @@ function migrateStore(store: Record<string, MenuData>): boolean {
         const oldItems = menu.items ?? {};
         const newItems: Record<string, KnownItemMeta> = {};
 
-        const dedupeTree = (entries: LayoutEntry[], seen = new Map<string, LayoutEntry>()): LayoutEntry[] => {
+        const defaultItemIds = Array.isArray(menu.defaultLayout)
+            ? collectLayoutItemIds(menu.defaultLayout)
+            : new Set<string>();
+
+        const rootItemIds = new Set<string>();
+        const collectRootIds = (entries: LayoutEntry[]) => {
+            for (const e of entries) {
+                if (e.type === "item") rootItemIds.add(e.id);
+                else if (e.type === "submenu" && Array.isArray(e.children)) collectRootIds(e.children);
+            }
+        };
+        collectRootIds(menu.layout);
+        if (Array.isArray(menu.defaultLayout)) collectRootIds(menu.defaultLayout);
+
+        const dedupeTree = (
+            entries: LayoutEntry[],
+            seen = new Map<string, LayoutEntry>(),
+            inNativeSubmenu = false
+        ): LayoutEntry[] => {
             const out: LayoutEntry[] = [];
             for (const entry of entries) {
                 if (entry.type === "separator" || entry.type === "action") {
@@ -918,7 +1083,7 @@ function migrateStore(store: Record<string, MenuData>): boolean {
                     out.push({
                         ...entry,
                         label: entry.label || "Submenu",
-                        children: dedupeTree(Array.isArray(entry.children) ? entry.children : [], seen),
+                        children: dedupeTree(Array.isArray(entry.children) ? entry.children : [], seen, inNativeSubmenu),
                     });
                     continue;
                 }
@@ -926,33 +1091,60 @@ function migrateStore(store: Record<string, MenuData>): boolean {
                     mutated = true;
                     continue;
                 }
-                const oldLabel = oldItems[entry.id]?.label;
+                const oldMeta = oldItems[entry.id];
+                const oldLabel = oldMeta?.label;
                 let normId = normalizeItemId(entry.id, oldLabel);
                 if (isLikelySpellcheckSuggestionItem(menu.navId, normId, oldLabel)) {
                     normId = "var:suggestion";
                 }
+                const isUserAdded =
+                    !defaultItemIds.has(normId) &&
+                    !defaultItemIds.has(entry.id) &&
+                    Boolean(
+                        entry.userAdded ||
+                        oldMeta?.isUserAdded ||
+                        (!inNativeSubmenu &&
+                            oldMeta &&
+                            typeof oldMeta.isPlugin === "boolean" &&
+                            oldMeta.isSubmenu === undefined &&
+                            oldMeta.isDanger === undefined)
+                    );
+                if (!inNativeSubmenu && !isUserAdded && isLeakedRootSubmenuItem(menu.navId, normId, oldLabel, rootItemIds)) {
+                    mutated = true;
+                    continue;
+                }
                 if (normId !== entry.id) mutated = true;
 
-                const isVarSub = Boolean(oldItems[entry.id]?.isVariableSubmenu) || isVariableSubmenu(normId, oldLabel);
+                const isVarSub = Boolean(oldMeta?.isVariableSubmenu) || isVariableSubmenu(normId, oldLabel);
                 const existing = seen.get(normId);
                 if (existing) {
                     if (entry.hidden) existing.hidden = true;
                     if (entry.customLabel && !existing.customLabel) existing.customLabel = entry.customLabel;
                     if (entry.customIcon !== undefined && existing.customIcon === undefined) existing.customIcon = entry.customIcon;
                     if (entry.customColor !== undefined && existing.customColor === undefined) existing.customColor = entry.customColor;
+                    if (isUserAdded && !existing.userAdded) existing.userAdded = true;
                     if (!isVarSub && Array.isArray(entry.children) && entry.children.length > 0 && (!existing.children || existing.children.length === 0)) {
-                        existing.children = dedupeTree(entry.children, seen);
+                        existing.children = dedupeTree(entry.children, seen, true);
                     }
                     mutated = true;
                 } else {
                     const nextEntry: LayoutEntry = { ...entry, id: normId };
+                    if (isUserAdded) {
+                        if (!nextEntry.userAdded) {
+                            nextEntry.userAdded = true;
+                            mutated = true;
+                        }
+                    } else if (nextEntry.userAdded) {
+                        delete nextEntry.userAdded;
+                        mutated = true;
+                    }
                     if (isVarSub) {
                         if (nextEntry.children !== undefined) {
                             delete nextEntry.children;
                             mutated = true;
                         }
                     } else if (Array.isArray(entry.children)) {
-                        nextEntry.children = dedupeTree(entry.children, seen);
+                        nextEntry.children = dedupeTree(entry.children, seen, true);
                     }
                     seen.set(normId, nextEntry);
                     out.push(nextEntry);
@@ -984,7 +1176,14 @@ function migrateStore(store: Record<string, MenuData>): boolean {
                     ? templatizeDynamicLabel(meta.label, normId, menu.navId)
                     : prettifyItemId(normId);
             const isVarSub = Boolean(meta?.isVariableSubmenu) || (Boolean(meta?.isSubmenu) && isVariableSubmenu(normId, cleanLabel));
-            if (cleanLabel !== meta?.label || Boolean(meta?.isVariableSubmenu) !== isVarSub || Boolean(meta?.isVariable) !== isVar) {
+            const layoutEntry = findEntryRecursive(menu.layout, normId, ["item"]);
+            const isUserAdded = Boolean(!defaultItemIds.has(normId) && (layoutEntry?.userAdded || meta?.isUserAdded));
+            if (
+                cleanLabel !== meta?.label ||
+                Boolean(meta?.isVariableSubmenu) !== isVarSub ||
+                Boolean(meta?.isVariable) !== isVar ||
+                Boolean(meta?.isUserAdded) !== isUserAdded
+            ) {
                 mutated = true;
             }
             if (!newItems[normId]) {
@@ -994,10 +1193,12 @@ function migrateStore(store: Record<string, MenuData>): boolean {
                     label: cleanLabel,
                     isVariable: isVar || undefined,
                     isVariableSubmenu: isVarSub || undefined,
+                    isUserAdded: isUserAdded || undefined,
                 };
             }
         }
         menu.items = newItems;
+        if (pruneOrphanedItems(menu)) mutated = true;
     }
     return mutated;
 }
@@ -1346,6 +1547,7 @@ function mergeDiscoveredMenuIntoStore(
                 Boolean(prevMeta.isVariable) !== Boolean(isVar) ||
                 Boolean(prevMeta.isDanger) !== Boolean(resolvedIsDanger) ||
                 Boolean(prevMeta.isPlugin) !== Boolean(resolvedIsPlugin) ||
+                Boolean(prevMeta.isUserAdded) ||
                 prevMeta.defaultIconId !== resolvedIconId
             ) {
                 existing.items[n.id] = {
@@ -1358,6 +1560,12 @@ function mergeDiscoveredMenuIntoStore(
                     isPlugin: resolvedIsPlugin,
                     defaultIconId: resolvedIconId,
                 };
+                changed = true;
+            }
+
+            const existingLayoutItem = findEntryRecursive(existing.layout, n.id, ["item"]);
+            if (existingLayoutItem?.userAdded) {
+                delete existingLayoutItem.userAdded;
                 changed = true;
             }
 
@@ -1440,6 +1648,10 @@ function mergeDiscoveredMenuIntoStore(
     };
 
     mergeList(nodes, null);
+
+    if (pruneOrphanedItems(existing)) {
+        changed = true;
+    }
 
     if (changed) {
         existing.lastSeen = Date.now();
@@ -1781,16 +1993,30 @@ export function addCustomItemById(navId: string, rawId: string, customLabel?: st
     if (!id) return;
     const menu = ensureMenu(navId);
     pushHistory();
+    const inDefault = collectLayoutItemIds(menu.defaultLayout).has(id);
     const existing = findEntryRecursive(menu.layout, id, ["item"]);
-    if (existing) existing.hidden = false;
-    else menu.layout.push({ type: "item", id, hidden: false });
+    if (existing) {
+        existing.hidden = false;
+        if (!inDefault) existing.userAdded = true;
+    } else {
+        menu.layout.push({
+            type: "item",
+            id,
+            hidden: false,
+            ...(inDefault ? {} : { userAdded: true }),
+        });
+    }
     if (!menu.items[id]) {
         menu.items[id] = {
             id,
             label: customLabel?.trim() || prettifyItemId(id),
             isPlugin: id.startsWith("vc-"),
             isVariable: id.startsWith("var:") || undefined,
+            isUserAdded: !inDefault || undefined,
         };
+    } else if (!inDefault) {
+        menu.items[id].isUserAdded = true;
+        if (customLabel?.trim()) menu.items[id].label = customLabel.trim();
     }
     menu.customized = true;
     emit();
@@ -2005,21 +2231,10 @@ function applyPresetPayload(payload: any): { ok: true; menusApplied: number; } |
         }
 
         if (existing) {
-            const layoutIds = collectLayoutItemIds(clonedLayout);
-            for (const id of Object.keys(existing.items)) {
-                if (!layoutIds.has(id)) {
-                    clonedLayout.push({ type: "item", id, hidden: Boolean(rawMenu.hideNewItems) });
-                    layoutIds.add(id);
-                }
-            }
+            mergeMissingLayoutEntries(clonedLayout, existing.layout, mergedItems, Boolean(rawMenu.hideNewItems));
             const nextDef = existing.defaultLayout.length > 0 ? cloneLayout(existing.defaultLayout) : clonedDef;
-            const defIds = collectLayoutItemIds(nextDef);
-            for (const id of Object.keys(rawMenu.items)) {
-                if (!defIds.has(id)) {
-                    nextDef.push({ type: "item", id, hidden: false });
-                    defIds.add(id);
-                }
-            }
+            mergeMissingLayoutEntries(nextDef, clonedDef, mergedItems, false);
+
             store[navId] = {
                 navId,
                 customized: Boolean(rawMenu.customized),
@@ -2206,27 +2421,11 @@ export function importBackupData(
                 }
 
                 if (clonedMenu.customized || !existing.customized) {
-                    const importedIds = collectLayoutItemIds(clonedMenu.layout);
                     const mergedLayout = cloneLayout(clonedMenu.layout);
-                    for (const id of Object.keys(existing.items)) {
-                        if (!importedIds.has(id)) {
-                            mergedLayout.push({
-                                type: "item",
-                                id,
-                                hidden: Boolean(clonedMenu.hideNewItems),
-                            });
-                            importedIds.add(id);
-                        }
-                    }
+                    mergeMissingLayoutEntries(mergedLayout, existing.layout, mergedItems, Boolean(clonedMenu.hideNewItems));
 
-                    const importedDefIds = collectLayoutItemIds(clonedMenu.defaultLayout);
                     const mergedDef = cloneLayout(clonedMenu.defaultLayout);
-                    for (const id of Object.keys(existing.items)) {
-                        if (!importedDefIds.has(id)) {
-                            mergedDef.push({ type: "item", id, hidden: false });
-                            importedDefIds.add(id);
-                        }
-                    }
+                    mergeMissingLayoutEntries(mergedDef, existing.defaultLayout, mergedItems, false);
 
                     nextStore[navId] = {
                         ...clonedMenu,
@@ -2237,17 +2436,8 @@ export function importBackupData(
                     };
                 } else {
                     existing.items = mergedItems;
-                    const existingIds = collectLayoutItemIds(existing.layout);
-                    for (const id of Object.keys(clonedMenu.items)) {
-                        if (!existingIds.has(id)) {
-                            existing.layout.push({
-                                type: "item",
-                                id,
-                                hidden: Boolean(existing.hideNewItems),
-                            });
-                            existingIds.add(id);
-                        }
-                    }
+                    mergeMissingLayoutEntries(existing.layout, clonedMenu.layout, mergedItems, Boolean(existing.hideNewItems));
+                    mergeMissingLayoutEntries(existing.defaultLayout, clonedMenu.defaultLayout, mergedItems, false);
                     existing.seenLive = Boolean(existing.seenLive || clonedMenu.seenLive);
                 }
             } else {
